@@ -1,0 +1,584 @@
+const DEFAULT_SETTINGS = {
+  model: {
+    provider: 'openai',
+    model: 'gpt-4.1-mini',
+    apiKey: '',
+    baseUrl: 'https://api.openai.com/v1'
+  },
+  privacy: {
+    includeScreenshotByDefault: true,
+    includeDomSnapshotByDefault: true,
+    savePromptLog: false
+  },
+  output: {
+    includeReferenceCrops: false
+  }
+};
+
+const REQUIRED_REPORT_HEADINGS = [
+  '# Style Identity',
+  '# Visual Language',
+  '# Layout Grammar',
+  '# 3D / Scene Guidance',
+  '# Interaction Signature',
+  '# Rebuild Constraints',
+  '# VIBE_CODING_BRIEF',
+  '# References'
+];
+
+chrome.runtime.onInstalled.addListener(async () => {
+  const { settings } = await chrome.storage.local.get('settings');
+  if (!settings) {
+    await chrome.storage.local.set({ settings: DEFAULT_SETTINGS });
+  }
+});
+
+chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+  if (message?.type === 'START_ANALYSIS') {
+    runAnalysis(message)
+      .then((result) => sendResponse({ ok: true, result }))
+      .catch((error) => sendResponse({ ok: false, error: error.message }));
+    return true;
+  }
+
+  if (message?.type === 'DOWNLOAD_STYLE_PACK') {
+    downloadStylePack(message.payload)
+      .then(() => sendResponse({ ok: true }))
+      .catch((error) => sendResponse({ ok: false, error: error.message }));
+    return true;
+  }
+
+  return false;
+});
+
+async function runAnalysis(message) {
+  const requestId = message.requestId || crypto.randomUUID();
+  const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+
+  if (!tab?.id) {
+    throw new Error('No active tab found.');
+  }
+
+  const settings = await getMergedSettings();
+  const includeScreenshot = settings.privacy.includeScreenshotByDefault;
+  const includeDomSnapshot = settings.privacy.includeDomSnapshotByDefault;
+
+  let screenshotDataUrl = '';
+  if (includeScreenshot) {
+    broadcastProgress(requestId, 'CAPTURE_SCREENSHOT', 15, 'Capturing screenshot...');
+    screenshotDataUrl = await chrome.tabs.captureVisibleTab(tab.windowId, { format: 'png' });
+  }
+
+  let snapshot = createEmptySnapshot(tab);
+  if (includeDomSnapshot) {
+    broadcastProgress(requestId, 'EXTRACT_DOM', 35, 'Extracting DOM snapshot...');
+    const domSnapshot = await chrome.tabs.sendMessage(tab.id, {
+      type: 'EXTRACT_DOM_SNAPSHOT',
+      requestId,
+      profile: 'v1-lite'
+    });
+
+    if (!domSnapshot?.ok) {
+      throw new Error(domSnapshot?.error || 'DOM extraction failed.');
+    }
+    snapshot = domSnapshot.data;
+  }
+
+  broadcastProgress(requestId, 'CALL_LLM', 60, 'Generating style report...');
+  const structured = await generateStructuredOutput({
+    snapshot,
+    screenshotDataUrl,
+    settings,
+    page: {
+      title: tab.title || '',
+      url: tab.url || ''
+    }
+  });
+
+  broadcastProgress(requestId, 'GENERATE_FILES', 85, 'Building style pack...');
+  const pack = buildStylePack(structured, {
+    title: tab.title || '',
+    url: tab.url || '',
+    screenshotDataUrl,
+    settings
+  });
+
+  const validation = validateStylePack(pack);
+  if (!validation.valid) {
+    throw new Error(`Style pack validation failed: ${validation.errors.join('; ')}`);
+  }
+
+  broadcastProgress(requestId, 'DONE', 100, 'Completed.');
+
+  return {
+    requestId,
+    pack,
+    quality: {
+      validation
+    }
+  };
+}
+
+async function getMergedSettings() {
+  const { settings } = await chrome.storage.local.get('settings');
+  return {
+    ...DEFAULT_SETTINGS,
+    ...(settings || {}),
+    model: {
+      ...DEFAULT_SETTINGS.model,
+      ...(settings?.model || {})
+    },
+    privacy: {
+      ...DEFAULT_SETTINGS.privacy,
+      ...(settings?.privacy || {})
+    },
+    output: {
+      ...DEFAULT_SETTINGS.output,
+      ...(settings?.output || {})
+    }
+  };
+}
+
+function broadcastProgress(requestId, stage, progress, message) {
+  chrome.runtime.sendMessage({
+    type: 'TASK_PROGRESS',
+    requestId,
+    stage,
+    progress,
+    message
+  });
+}
+
+function createEmptySnapshot(tab) {
+  return {
+    meta: {
+      url: tab.url || '',
+      title: tab.title || '',
+      viewport: { width: 0, height: 0 }
+    },
+    colors: { palette: [] },
+    typography: { families: [], sizes: [], weights: [] },
+    layout: {
+      containerMaxWidth: undefined,
+      gridUsageRatio: 0,
+      flexUsageRatio: 0,
+      sections: [],
+      symmetry: 'mixed'
+    },
+    components: {
+      buttonCount: 0,
+      cardCount: 0,
+      formCount: 0,
+      navCount: 0
+    },
+    motion: {
+      transitionCount: 0,
+      animationCount: 0,
+      commonDurationsMs: []
+    },
+    scene3d: {
+      level: 'none',
+      evidence: []
+    }
+  };
+}
+
+async function generateStructuredOutput({ snapshot, settings, page }) {
+  const apiKey = settings?.model?.apiKey;
+  if (settings?.model?.provider === 'openai' && apiKey) {
+    try {
+      return await callOpenAI(snapshot, settings, page);
+    } catch (error) {
+      console.warn('OpenAI call failed, fallback to local heuristic report.', error);
+    }
+  }
+
+  return localHeuristicOutput(snapshot, page);
+}
+
+async function callOpenAI(snapshot, settings, page) {
+  const baseUrl = settings?.model?.baseUrl || 'https://api.openai.com/v1';
+  const model = settings?.model?.model || 'gpt-4.1-mini';
+  const payload = {
+    model,
+    temperature: 0.2,
+    messages: [
+      {
+        role: 'system',
+        content: [
+          'You are a UI design analyst for vibe-coding reconstruction.',
+          'Return valid JSON only with keys: reportMarkdown, themeTokensJson, snippetsMarkdown.'
+        ].join(' ')
+      },
+      {
+        role: 'user',
+        content: [
+          `Page: ${page.url}`,
+          'Analyze the snapshot and produce a structured style report with required headings.',
+          JSON.stringify(snapshot).slice(0, 12000)
+        ].join('\n')
+      }
+    ],
+    response_format: {
+      type: 'json_object'
+    }
+  };
+
+  const response = await fetch(`${baseUrl}/chat/completions`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${settings.model.apiKey}`
+    },
+    body: JSON.stringify(payload)
+  });
+
+  if (!response.ok) {
+    throw new Error(`OpenAI request failed: ${response.status}`);
+  }
+
+  const data = await response.json();
+  const content = data?.choices?.[0]?.message?.content;
+  const parsed = parseModelJson(content);
+
+  return normalizeStructuredOutput(parsed, snapshot, page);
+}
+
+function parseModelJson(content) {
+  if (!content) {
+    throw new Error('No model output content.');
+  }
+
+  const trimmed = String(content).trim();
+  if (trimmed.startsWith('{')) {
+    return JSON.parse(trimmed);
+  }
+
+  const codeBlockMatch = trimmed.match(/```(?:json)?\s*([\s\S]*?)\s*```/i);
+  if (codeBlockMatch?.[1]) {
+    return JSON.parse(codeBlockMatch[1]);
+  }
+
+  const firstBrace = trimmed.indexOf('{');
+  const lastBrace = trimmed.lastIndexOf('}');
+  if (firstBrace >= 0 && lastBrace > firstBrace) {
+    return JSON.parse(trimmed.slice(firstBrace, lastBrace + 1));
+  }
+
+  throw new Error('Unable to parse model JSON output.');
+}
+
+function normalizeStructuredOutput(parsed, snapshot, page) {
+  const fallback = localHeuristicOutput(snapshot, page);
+  return {
+    reportMarkdown: parsed?.reportMarkdown || fallback.reportMarkdown,
+    themeTokensJson: parsed?.themeTokensJson || fallback.themeTokensJson,
+    snippetsMarkdown: parsed?.snippetsMarkdown || fallback.snippetsMarkdown
+  };
+}
+
+function localHeuristicOutput(snapshot, page) {
+  const topColors = snapshot?.colors?.palette?.slice(0, 8) || [];
+  const headingFont = snapshot?.typography?.families?.[0]?.name || 'system-ui';
+  const layoutStyle = snapshot?.layout?.symmetry || 'mixed';
+  const scene3d = snapshot?.scene3d?.level || 'none';
+  const styleTags = inferStyleTags(snapshot, topColors);
+
+  const reportMarkdown = `# Style Identity
+- Source: ${page.url}
+- Primary vibe: ${styleTags.primary.join(', ')}
+- Secondary vibe: ${styleTags.secondary.join(', ')}
+- Layout tendency: ${layoutStyle}
+
+# Visual Language
+- Dominant colors: ${topColors.map((c) => c.hex).join(', ') || 'N/A'}
+- Heading font candidate: ${headingFont}
+- Visual intensity: ${styleTags.intensity}
+
+# Layout Grammar
+- Sections: ${(snapshot?.layout?.sections || []).join(', ') || 'N/A'}
+- Grid ratio: ${snapshot?.layout?.gridUsageRatio ?? 0}
+- Flex ratio: ${snapshot?.layout?.flexUsageRatio ?? 0}
+
+# 3D / Scene Guidance
+- Level: ${scene3d}
+- Guidance: ${scene3d === 'none' ? 'Use flat layers and depth by shadows only.' : 'Use subtle perspective and controlled depth for hero scene.'}
+
+# Interaction Signature
+- Transition count: ${snapshot?.motion?.transitionCount || 0}
+- Animation count: ${snapshot?.motion?.animationCount || 0}
+
+# Rebuild Constraints
+## Must Keep
+- Preserve main contrast ratio and color hierarchy.
+- Keep spacing rhythm from detected section structure.
+- Keep layout tendency as ${layoutStyle}.
+
+## Avoid
+- Overriding all colors with a flat palette.
+- Ignoring typography hierarchy.
+
+## Can Adjust
+- Brand accent hue (while preserving contrast).
+- Card corner radius by +/- 2px.
+
+# VIBE_CODING_BRIEF
+STYLE_CORE: ${styleTags.primary.join(' + ')}
+STYLE_SECONDARY: ${styleTags.secondary.join(' + ')}
+LAYOUT_RULES: preserve hierarchy and section rhythm; layout=${layoutStyle}
+THREE_D_RULES: ${scene3d}
+TOKENS_REF: ./theme-tokens.json
+SNIPPETS_REF: ./style-snippets.md
+
+# References
+- ./theme-tokens.json
+- ./style-snippets.md
+- ./reference-full.png
+`;
+
+  const themeTokensJson = {
+    version: '1.0',
+    styleTags,
+    color: {
+      primary: { 500: topColors[0]?.hex || '#3b82f6' },
+      secondary: { 500: topColors[1]?.hex || '#8b5cf6' },
+      accent: { 500: topColors[2]?.hex || '#22c55e' },
+      neutral: { 0: '#ffffff', 1000: '#111827' },
+      semantic: {
+        success: '#16a34a',
+        warning: '#f59e0b',
+        danger: '#dc2626',
+        info: '#2563eb'
+      },
+      text: {
+        primary: '#111827',
+        secondary: '#4b5563',
+        inverse: '#ffffff'
+      },
+      background: {
+        base: '#ffffff',
+        elevated: '#f9fafb',
+        overlay: '#ffffffcc'
+      },
+      border: {
+        default: '#e5e7eb',
+        strong: '#9ca3af'
+      }
+    },
+    typography: {
+      fontFamily: {
+        base: headingFont,
+        heading: headingFont,
+        mono: 'ui-monospace, SFMono-Regular, Menlo, monospace'
+      },
+      fontSize: { xs: '12px', sm: '14px', md: '16px', lg: '20px', xl: '28px' },
+      fontWeight: { regular: 400, medium: 500, semibold: 600, bold: 700 },
+      lineHeight: { tight: 1.2, normal: 1.5, relaxed: 1.7 }
+    },
+    radius: { sm: '6px', md: '10px', lg: '16px', xl: '24px' },
+    shadow: {
+      sm: '0 1px 2px rgba(0,0,0,0.08)',
+      md: '0 10px 30px rgba(0,0,0,0.12)',
+      glow: '0 0 24px rgba(59,130,246,0.35)'
+    },
+    spacing: { 1: '4px', 2: '8px', 3: '12px', 4: '16px', 6: '24px', 8: '32px' },
+    motion: {
+      duration: { fast: '120ms', base: '200ms', slow: '320ms' },
+      easing: { standard: 'cubic-bezier(0.2, 0.8, 0.2, 1)' }
+    }
+  };
+
+  const snippetsMarkdown = `## CSS Variables (:root)
+
+\`\`\`css
+:root {
+  --color-primary: ${themeTokensJson.color.primary[500]};
+  --color-secondary: ${themeTokensJson.color.secondary[500]};
+  --color-accent: ${themeTokensJson.color.accent[500]};
+  --radius-md: ${themeTokensJson.radius.md};
+  --shadow-md: ${themeTokensJson.shadow.md};
+}
+\`\`\`
+
+## Base Typography & Page
+
+\`\`\`css
+body {
+  font-family: ${headingFont};
+  color: var(--color-text-primary, #111827);
+  background: var(--color-bg-base, #fff);
+}
+\`\`\`
+
+## Core Components (Button / Card / Input)
+
+\`\`\`css
+.btn-primary {
+  background: var(--color-primary);
+  border-radius: var(--radius-md);
+  box-shadow: var(--shadow-md);
+}
+.card {
+  border: 1px solid #e5e7eb;
+  border-radius: var(--radius-md);
+}
+\`\`\`
+
+## Hero/Layout Skeleton
+
+\`\`\`css
+.hero {
+  display: grid;
+  grid-template-columns: 1.2fr 1fr;
+  gap: 2rem;
+}
+\`\`\`
+`;
+
+  return { reportMarkdown, themeTokensJson, snippetsMarkdown };
+}
+
+function inferStyleTags(snapshot, topColors) {
+  const avgSaturationSignal = topColors.length >= 3 ? 'high' : 'medium';
+  const darkColorCount = topColors.filter((item) => isDarkHex(item.hex)).length;
+  const hasStrong3D = snapshot?.scene3d?.level === 'strong';
+  const asymmetric = snapshot?.layout?.symmetry === 'asymmetric';
+
+  const primary = ['modern'];
+  const secondary = [];
+
+  if (darkColorCount >= 3 && avgSaturationSignal === 'high') {
+    primary.push('cyberpunk');
+  }
+  if (asymmetric) {
+    secondary.push('asymmetric-layout');
+  } else {
+    secondary.push('symmetric-layout');
+  }
+  if (hasStrong3D) {
+    secondary.push('3d-heavy');
+  } else if (snapshot?.scene3d?.level === 'mild') {
+    secondary.push('3d-accent');
+  }
+
+  return {
+    primary,
+    secondary,
+    intensity: avgSaturationSignal
+  };
+}
+
+function isDarkHex(hex) {
+  const match = String(hex).match(/^#([\da-f]{2})([\da-f]{2})([\da-f]{2})$/i);
+  if (!match) {
+    return false;
+  }
+  const r = parseInt(match[1], 16);
+  const g = parseInt(match[2], 16);
+  const b = parseInt(match[3], 16);
+  const luma = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+  return luma < 96;
+}
+
+function buildStylePack(structured, context) {
+  const packId = makePackId(context.url);
+
+  const manifest = {
+    spec_version: '1.0',
+    pack_id: packId,
+    created_at: new Date().toISOString(),
+    source: {
+      url: context.url,
+      title: context.title
+    },
+    privacy: {
+      contains_screenshot: Boolean(context.screenshotDataUrl),
+      contains_dom_snapshot: context.settings.privacy.includeDomSnapshotByDefault
+    },
+    files: {
+      report: './style-report.md',
+      tokens: './theme-tokens.json',
+      snippets: './style-snippets.md',
+      reference_full: context.screenshotDataUrl ? './reference-full.png' : null
+    }
+  };
+
+  const files = {
+    'style-report.md': structured.reportMarkdown,
+    'theme-tokens.json': JSON.stringify(structured.themeTokensJson, null, 2),
+    'style-snippets.md': structured.snippetsMarkdown,
+    'manifest.json': JSON.stringify(manifest, null, 2)
+  };
+
+  if (context.screenshotDataUrl) {
+    files['reference-full.png'] = context.screenshotDataUrl;
+  }
+
+  return { packId, files };
+}
+
+function validateStylePack(pack) {
+  const errors = [];
+  const files = pack?.files || {};
+  const required = ['style-report.md', 'theme-tokens.json', 'style-snippets.md', 'manifest.json'];
+
+  for (const name of required) {
+    if (!files[name]) {
+      errors.push(`missing file: ${name}`);
+    }
+  }
+
+  const report = String(files['style-report.md'] || '');
+  for (const heading of REQUIRED_REPORT_HEADINGS) {
+    if (!report.includes(heading)) {
+      errors.push(`report missing heading: ${heading}`);
+    }
+  }
+
+  try {
+    const tokens = JSON.parse(String(files['theme-tokens.json'] || '{}'));
+    if (!tokens.color || !tokens.typography || !tokens.spacing) {
+      errors.push('tokens missing color/typography/spacing');
+    }
+  } catch {
+    errors.push('theme-tokens.json is not valid JSON');
+  }
+
+  return {
+    valid: errors.length === 0,
+    errors
+  };
+}
+
+function makePackId(urlString) {
+  const now = new Date();
+  const ts = now.toISOString().replace(/[-:]/g, '').slice(0, 15);
+  let domain = 'unknown';
+  try {
+    domain = new URL(urlString).hostname;
+  } catch {
+    // noop
+  }
+  return `${domain}_${ts}`;
+}
+
+async function downloadStylePack(payload) {
+  if (!payload?.packId || !payload?.files) {
+    throw new Error('Invalid pack payload.');
+  }
+
+  const entries = Object.entries(payload.files);
+  for (const [fileName, content] of entries) {
+    const isPng = fileName.endsWith('.png');
+    const url = isPng
+      ? content
+      : `data:text/plain;charset=utf-8,${encodeURIComponent(String(content))}`;
+
+    await chrome.downloads.download({
+      url,
+      filename: `${payload.packId}/${fileName}`,
+      saveAs: false,
+      conflictAction: 'uniquify'
+    });
+  }
+}

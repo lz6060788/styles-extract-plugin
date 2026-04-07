@@ -1,0 +1,24 @@
+{
+  "manifest_version": 3,
+  "name": "Styles Extract Plugin",
+  "description": "Extract webpage visual style and export a style pack for vibe-coding.",
+  "version": "0.1.0",
+  "permissions": ["activeTab", "scripting", "storage", "tabs", "downloads"],
+  "host_permissions": ["<all_urls>"],
+  "background": {
+    "service_worker": "background.js",
+    "type": "module"
+  },
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "Style Extract"
+  },
+  "options_page": "options.html",
+  "content_scripts": [
+    {
+      "matches": ["<all_urls>"],
+      "js": ["content-script.js"],
+      "run_at": "document_idle"
+    }
+  ]
+}
