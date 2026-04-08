@@ -35,11 +35,18 @@ analyzeBtn.addEventListener('click', async () => {
 
   const report = latestPack.files['style-report.md'] || '';
   const validation = response.result?.quality?.validation;
+  const llm = response.result?.quality?.llm;
   const validationText = validation?.valid
     ? '\n\n[Validation] style-pack checks passed.'
     : `\n\n[Validation] failed: ${(validation?.errors || []).join(', ')}`;
 
-  resultBox.textContent = report.slice(0, 1500) + validationText;
+  const llmText = llm?.used === 'remote'
+    ? `\n\n[LLM] remote ok: ${llm.provider || ''} ${llm.model || ''}`.trimEnd()
+    : llm?.used === 'heuristic'
+      ? `\n\n[LLM] fallback to heuristic: ${llm.error || 'unknown error'}`
+      : '';
+
+  resultBox.textContent = report.slice(0, 1500) + validationText + llmText;
 });
 
 downloadBtn.addEventListener('click', async () => {

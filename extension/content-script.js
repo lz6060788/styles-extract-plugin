@@ -1,4 +1,9 @@
 chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+  if (message?.type === 'PING_CONTENT_SCRIPT') {
+    sendResponse({ ok: true });
+    return false;
+  }
+
   if (message?.type !== 'EXTRACT_DOM_SNAPSHOT') {
     return false;
   }

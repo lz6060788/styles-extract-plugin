@@ -2,23 +2,13 @@
 <html lang="zh-CN">
   <head>
     <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>Style Extract</title>
-    <style>
-      body { font-family: Arial, sans-serif; width: 340px; margin: 0; padding: 12px; }
-      button { width: 100%; padding: 10px; margin-top: 8px; cursor: pointer; }
-      pre { white-space: pre-wrap; max-height: 180px; overflow: auto; background: #f6f7f9; padding: 8px; border-radius: 6px; }
-      .muted { color: #666; font-size: 12px; }
-      .row { margin-top: 8px; }
-    </style>
+    <script type="module" crossorigin src="./assets/popup.js"></script>
+    <link rel="modulepreload" crossorigin href="./assets/storage-BR_x2sWj.js">
+    <link rel="stylesheet" crossorigin href="./assets/popup.css">
   </head>
   <body>
-    <h3>风格提取</h3>
-    <div class="muted">一键分析当前页面并生成 style-pack。</div>
-    <button id="analyzeBtn">开始分析</button>
-    <button id="downloadBtn" disabled>下载 style-pack 文件</button>
-    <div class="row muted" id="progressText">等待开始…</div>
-    <pre id="resultBox">暂无结果。</pre>
-    <div class="row"><a href="options.html" target="_blank">打开设置</a></div>
-    <script src="popup.js"></script>
+    <div id="root"></div>
   </body>
 </html>

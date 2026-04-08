@@ -1,81 +1,15 @@
-const provider = document.getElementById('provider');
-const model = document.getElementById('model');
-const baseUrl = document.getElementById('baseUrl');
-const apiKey = document.getElementById('apiKey');
-const includeScreenshot = document.getElementById('includeScreenshot');
-const includeDomSnapshot = document.getElementById('includeDomSnapshot');
-const saveBtn = document.getElementById('saveBtn');
-const status = document.getElementById('status');
-
-const defaults = {
-  model: {
-    provider: 'openai',
-    model: 'gpt-4.1-mini',
-    apiKey: '',
-    baseUrl: 'https://api.openai.com/v1'
-  },
-  privacy: {
-    includeScreenshotByDefault: true,
-    includeDomSnapshotByDefault: true,
-    savePromptLog: false
-  },
-  output: {
-    includeReferenceCrops: false
-  }
-};
-
-(async function init() {
-  const { settings } = await chrome.storage.local.get('settings');
-  const merged = mergeSettings(defaults, settings || {});
-
-  provider.value = merged.model.provider;
-  model.value = merged.model.model;
-  baseUrl.value = merged.model.baseUrl;
-  apiKey.value = merged.model.apiKey || '';
-  includeScreenshot.checked = merged.privacy.includeScreenshotByDefault;
-  includeDomSnapshot.checked = merged.privacy.includeDomSnapshotByDefault;
-})();
-
-saveBtn.addEventListener('click', async () => {
-  const settings = {
-    model: {
-      provider: provider.value,
-      model: model.value.trim(),
-      baseUrl: baseUrl.value.trim(),
-      apiKey: apiKey.value.trim()
-    },
-    privacy: {
-      includeScreenshotByDefault: includeScreenshot.checked,
-      includeDomSnapshotByDefault: includeDomSnapshot.checked,
-      savePromptLog: false
-    },
-    output: {
-      includeReferenceCrops: false
-    }
-  };
-
-  await chrome.storage.local.set({ settings });
-  status.textContent = '设置已保存。';
-  setTimeout(() => {
-    status.textContent = '';
-  }, 1500);
-});
-
-function mergeSettings(base, incoming) {
-  return {
-    ...base,
-    ...incoming,
-    model: {
-      ...base.model,
-      ...(incoming.model || {})
-    },
-    privacy: {
-      ...base.privacy,
-      ...(incoming.privacy || {})
-    },
-    output: {
-      ...base.output,
-      ...(incoming.output || {})
-    }
-  };
-}
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Styles Extract 设置</title>
+    <script type="module" crossorigin src="./assets/options.js"></script>
+    <link rel="modulepreload" crossorigin href="./assets/storage-BR_x2sWj.js">
+    <link rel="modulepreload" crossorigin href="./assets/settings-DFJ0MVxK.js">
+    <link rel="stylesheet" crossorigin href="./assets/options.css">
+  </head>
+  <body>
+    <div id="root"></div>
+  </body>
+</html>

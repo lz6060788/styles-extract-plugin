@@ -1,0 +1,2 @@
+const o={model:{provider:"openai",model:"gpt-5.4-mini",apiKey:"",baseUrl:"https://api.openai.com/v1"},privacy:{includeScreenshotByDefault:!0,includeDomSnapshotByDefault:!0,savePromptLog:!1},output:{includeReferenceCrops:!1}};function p(e,t){return{...e,...t,model:{...e.model,...t?.model||{}},privacy:{...e.privacy,...t?.privacy||{}},output:{...e.output,...t?.output||{}}}}export{o as d,p as m};
+//# sourceMappingURL=settings-DFJ0MVxK.js.map
