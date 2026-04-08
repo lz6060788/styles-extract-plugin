@@ -4,6 +4,13 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     return false;
   }
 
+  if (message?.type === 'CAPTURE_FULL_PAGE') {
+    captureFullPage()
+      .then((dataUrl) => sendResponse({ ok: true, dataUrl }))
+      .catch((error) => sendResponse({ ok: false, error: String(error?.message || error) }));
+    return true;
+  }
+
   if (message?.type !== 'EXTRACT_DOM_SNAPSHOT') {
     return false;
   }
@@ -65,6 +72,7 @@ function extractDomSnapshot() {
   }
 
   const symmetry = detectSymmetry();
+  const tokens = extractThemeTokens();
 
   return {
     meta: {
@@ -72,6 +80,7 @@ function extractDomSnapshot() {
       title: document.title,
       viewport: { width: window.innerWidth, height: window.innerHeight }
     },
+    tokens,
     colors: {
       palette: topEntries(mergeColorMaps(textColorCounts, bgColorCounts), 12).map(([hex, count]) => ({
         hex,
@@ -106,6 +115,120 @@ function extractDomSnapshot() {
       evidence: []
     }
   };
+}
+
+async function captureFullPage() {
+  const dpr = window.devicePixelRatio || 1;
+  const totalHeight = Math.max(
+    document.documentElement.scrollHeight,
+    document.body?.scrollHeight || 0,
+    document.documentElement.clientHeight
+  );
+  const viewportHeight = window.innerHeight;
+  const viewportWidth = window.innerWidth;
+  const originalY = window.scrollY;
+
+  const canvas = document.createElement('canvas');
+  canvas.width = Math.round(viewportWidth * dpr);
+  canvas.height = Math.round(totalHeight * dpr);
+  const ctx = canvas.getContext('2d');
+  if (!ctx) {
+    throw new Error('Canvas2D not available for stitching.');
+  }
+
+  const steps = Math.max(1, Math.ceil(totalHeight / viewportHeight));
+  for (let i = 0; i < steps; i += 1) {
+    const y = Math.min(i * viewportHeight, Math.max(0, totalHeight - viewportHeight));
+    window.scrollTo(0, y);
+    await new Promise((resolve) => setTimeout(resolve, 140));
+    const shot = (await chrome.runtime.sendMessage({ type: 'CAPTURE_VISIBLE_REQUEST' })) || {};
+    const url = String(shot?.dataUrl || '');
+    if (!shot?.ok || !url) {
+      throw new Error('Visible capture failed.');
+    }
+    const img = await loadImage(url);
+    const drawY = Math.round(y * dpr);
+    ctx.drawImage(img, 0, 0, canvas.width, Math.round(viewportHeight * dpr), 0, drawY, canvas.width, Math.round(viewportHeight * dpr));
+  }
+
+  window.scrollTo(0, originalY);
+  return canvas.toDataURL('image/png');
+}
+
+function loadImage(src) {
+  return new Promise((resolve, reject) => {
+    const img = new Image();
+    img.onload = () => resolve(img);
+    img.onerror = (e) => reject(new Error('Image load failed'));
+    img.src = src;
+  });
+}
+
+function extractThemeTokens() {
+  const cssVars = extractRootCssVariables();
+  const computed = extractComputedBasics();
+  const spacingCandidates = extractSpacingCandidates();
+  return { cssVars, computed, spacingCandidates };
+}
+
+function extractRootCssVariables() {
+  const cssVars = {};
+  const style = getComputedStyle(document.documentElement);
+  for (let i = 0; i < style.length; i += 1) {
+    const name = style[i];
+    if (!name || !name.startsWith('--')) {
+      continue;
+    }
+    const value = style.getPropertyValue(name).trim();
+    if (value) {
+      cssVars[name] = value;
+    }
+  }
+  return cssVars;
+}
+
+function extractComputedBasics() {
+  const body = document.body;
+  const style = body ? getComputedStyle(body) : null;
+  if (!style) {
+    return {};
+  }
+  return {
+    fontFamily: style.fontFamily || '',
+    fontSize: style.fontSize || '',
+    fontWeight: style.fontWeight || '',
+    color: toHex(style.color),
+    backgroundColor: toHex(style.backgroundColor)
+  };
+}
+
+function extractSpacingCandidates() {
+  const values = [];
+  const elements = Array.from(document.querySelectorAll('*, *::before, *::after')).slice(0, 1500);
+  for (const el of elements) {
+    const style = getComputedStyle(el);
+    pushPx(values, style.marginTop);
+    pushPx(values, style.marginRight);
+    pushPx(values, style.marginBottom);
+    pushPx(values, style.marginLeft);
+    pushPx(values, style.paddingTop);
+    pushPx(values, style.paddingRight);
+    pushPx(values, style.paddingBottom);
+    pushPx(values, style.paddingLeft);
+    pushPx(values, style.gap);
+    pushPx(values, style.rowGap);
+    pushPx(values, style.columnGap);
+  }
+  const unique = [...new Set(values.filter((n) => n > 0 && isFinite(n)))];
+  unique.sort((a, b) => a - b);
+  return unique.slice(0, 12);
+}
+
+function pushPx(arr, raw) {
+  const v = Number(String(raw || '').replace('px', '').trim());
+  if (!Number.isNaN(v)) {
+    arr.push(v);
+  }
 }
 
 function incr(map, key) {

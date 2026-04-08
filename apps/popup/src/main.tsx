@@ -37,7 +37,7 @@ type Pack = {
   files: Record<string, string>;
 };
 
-type ResultTab = 'report' | 'tokens' | 'snippets' | 'manifest';
+type ResultTab = 'report' | 'tokens' | 'manifest';
 
 function App() {
   const [running, setRunning] = React.useState(false);
@@ -157,9 +157,6 @@ function App() {
     if (resultTab === 'tokens') {
       return String(files['theme-tokens.json'] || '—');
     }
-    if (resultTab === 'snippets') {
-      return String(files['style-snippets.md'] || '—');
-    }
     if (resultTab === 'manifest') {
       return String(files['manifest.json'] || '—');
     }
@@ -240,18 +237,6 @@ function App() {
                 type="button"
               >
                 Tokens
-              </button>
-              <button
-                className={`inline-flex h-8 items-center justify-center rounded-full border px-3 text-xs transition ${
-                  resultTab === 'snippets'
-                    ? 'border-primary/40 bg-primary/20 text-foreground'
-                    : 'border-white/10 bg-black/20 text-muted-foreground hover:border-primary/30 hover:text-foreground'
-                }`}
-                onClick={() => setResultTab('snippets')}
-                disabled={!latestPack}
-                type="button"
-              >
-                Snippets
               </button>
               <button
                 className={`inline-flex h-8 items-center justify-center rounded-full border px-3 text-xs transition ${

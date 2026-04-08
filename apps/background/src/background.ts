@@ -26,6 +26,37 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     return true;
   }
 
+  if (message?.type === 'CAPTURE_VISIBLE_REQUEST') {
+    const sender = _sender as chrome.runtime.MessageSender;
+    const op = (async () => {
+      try {
+        let windowId: number | undefined = undefined;
+        const tabId = sender?.tab?.id;
+        if (typeof sender?.tab?.windowId === 'number') {
+          windowId = sender.tab.windowId;
+        } else if (typeof tabId === 'number') {
+          try {
+            const tabInfo = await chrome.tabs.get(tabId);
+            windowId = tabInfo?.windowId;
+          } catch {
+            windowId = undefined;
+          }
+        }
+        const dataUrl = await chrome.tabs.captureVisibleTab(windowId, { format: 'png' });
+        return { ok: true as const, dataUrl };
+      } catch (err) {
+        try {
+          const dataUrl = await chrome.tabs.captureVisibleTab(undefined, { format: 'png' });
+          return { ok: true as const, dataUrl };
+        } catch (error) {
+          return { ok: false as const, error: String((error as { message?: string })?.message || error) };
+        }
+      }
+    })();
+    op.then((res) => sendResponse(res)).catch((error) => sendResponse({ ok: false, error: String(error?.message || error) }));
+    return true;
+  }
+
   if (message?.type === 'DOWNLOAD_STYLE_PACK') {
     downloadStylePack(message.payload)
       .then(() => sendResponse({ ok: true }))
@@ -50,8 +81,24 @@ async function runAnalysis(message: { requestId?: string }) {
 
   let screenshotDataUrl = '';
   if (includeScreenshot) {
-    broadcastProgress(requestId, 'CAPTURE_SCREENSHOT', 15, 'Capturing screenshot...');
-    screenshotDataUrl = await chrome.tabs.captureVisibleTab(tab.windowId, { format: 'png' });
+    try {
+      await ensureTabReadyForExtraction(tab);
+      broadcastProgress(requestId, 'CAPTURE_SCREENSHOT', 15, 'Capturing full-page screenshot...');
+      const fullPage = (await chrome.tabs.sendMessage(tab.id, { type: 'CAPTURE_FULL_PAGE', requestId })) as {
+        ok?: boolean;
+        dataUrl?: string;
+        error?: string;
+      };
+      if (fullPage?.ok && fullPage?.dataUrl) {
+        screenshotDataUrl = fullPage.dataUrl;
+      } else {
+        broadcastProgress(requestId, 'CAPTURE_SCREENSHOT_SKIP', 18, String(fullPage?.error || 'Visible capture failed. Skipped.'));
+        screenshotDataUrl = '';
+      }
+    } catch (e) {
+      broadcastProgress(requestId, 'CAPTURE_SCREENSHOT_SKIP', 18, String((e as { message?: string })?.message || e));
+      screenshotDataUrl = '';
+    }
   }
 
   let snapshot = createEmptySnapshot(tab);
@@ -70,6 +117,9 @@ async function runAnalysis(message: { requestId?: string }) {
     snapshot = domSnapshot.data;
   }
 
+  broadcastProgress(requestId, 'EXTRACT_TOKENS', 55, 'Extracting theme tokens...');
+  const themeTokensJson = buildThemeTokensJsonFromSnapshot(snapshot);
+
   broadcastProgress(requestId, 'CALL_LLM', 60, 'Generating style report...');
   const structured = await generateStructuredOutput({
     snapshot,
@@ -82,7 +132,7 @@ async function runAnalysis(message: { requestId?: string }) {
   });
 
   broadcastProgress(requestId, 'GENERATE_FILES', 85, 'Building style pack...');
-  const pack = buildStylePack(structured, {
+  const pack = buildStylePack({ ...structured, themeTokensJson }, {
     title: tab.title || '',
     url: tab.url || '',
     screenshotDataUrl,
@@ -396,6 +446,17 @@ function parseModelJson(content: string) {
 
 type SnapshotColor = { hex: string };
 type Snapshot = {
+  tokens?: {
+    cssVars?: Record<string, string>;
+    computed?: {
+      fontFamily?: string;
+      fontSize?: string;
+      fontWeight?: string;
+      color?: string;
+      backgroundColor?: string;
+    };
+    spacingCandidates?: Array<number>;
+  };
   colors?: { palette?: SnapshotColor[] };
   typography?: { families?: Array<{ name: string }> };
   layout?: {
@@ -545,15 +606,74 @@ STYLE_SECONDARY: ${styleTags.secondary.join(' + ')}
 LAYOUT_RULES: preserve hierarchy and section rhythm; layout=${layoutStyle}
 THREE_D_RULES: ${scene3d}
 TOKENS_REF: ./theme-tokens.json
-SNIPPETS_REF: ./style-snippets.md
 
 # References
 - ./theme-tokens.json
-- ./style-snippets.md
 - ./reference-full.png
 `;
 
-  const themeTokensJson = {
+  const themeTokensJson = localHeuristicThemeTokensJson(snapshot);
+
+  const snippetsMarkdown = '';
+
+  return { reportMarkdown, themeTokensJson, snippetsMarkdown };
+}
+
+function buildThemeTokensJsonFromSnapshot(snapshot: unknown) {
+  const snap = snapshot as Snapshot;
+  const cssVars = snap?.tokens?.cssVars || {};
+  const computed = snap?.tokens?.computed || {};
+
+  const pickedPrimary =
+    pickCssVarColor(cssVars, [/primary/i, /brand/i, /accent/i, /main/i, /link/i]) ||
+    '';
+  const pickedSecondary = pickCssVarColor(cssVars, [/secondary/i, /alt/i]);
+  const pickedAccent = pickCssVarColor(cssVars, [/accent/i, /highlight/i]);
+
+  const pickedText = pickCssVarColor(cssVars, [/text.*primary/i, /foreground/i, /fg/i, /text/i]) || normalizeCssColor(computed.color);
+  const pickedBg = pickCssVarColor(cssVars, [/background/i, /bg/i, /surface/i, /canvas/i]) || normalizeCssColor(computed.backgroundColor);
+
+  // 不再抛错：允许为空，但不使用任何默认值
+
+  const fontFamily = String(computed.fontFamily || '').trim();
+
+  const spacing = pickSpacingFromCssVars(cssVars);
+  const spacingKeys = Object.keys(spacing);
+  if (spacingKeys.length === 0) {
+    const derived = deriveSpacingFromCandidates(snap?.tokens?.spacingCandidates || []);
+    if (Object.keys(derived).length > 0) {
+      Object.assign(spacing, derived);
+    }
+  }
+
+  const typography: Record<string, unknown> = {
+    fontFamily: {
+      ...(fontFamily ? { base: fontFamily, heading: fontFamily } : {})
+    }
+  };
+  // 字体缺失时允许空
+
+  return {
+    version: '1.0',
+    color: {
+      ...(pickedPrimary ? { primary: { 500: pickedPrimary } } : {}),
+      ...(pickedSecondary ? { secondary: { 500: pickedSecondary } } : {}),
+      ...(pickedAccent ? { accent: { 500: pickedAccent } } : {}),
+      ...(pickedText ? { text: { primary: pickedText } } : {}),
+      ...(pickedBg ? { background: { base: pickedBg } } : {})
+    },
+    typography,
+    spacing
+  };
+}
+
+function localHeuristicThemeTokensJson(snapshot: unknown) {
+  const snap = snapshot as Snapshot;
+  const topColors = snap?.colors?.palette?.slice(0, 8) || [];
+  const headingFont = snap?.typography?.families?.[0]?.name || 'system-ui';
+  const styleTags = inferStyleTags(snap, topColors);
+
+  return {
     version: '1.0',
     styleTags,
     color: {
@@ -604,55 +724,100 @@ SNIPPETS_REF: ./style-snippets.md
       easing: { standard: 'cubic-bezier(0.2, 0.8, 0.2, 1)' }
     }
   };
-
-  const snippetsMarkdown = `## CSS Variables (:root)
-
-\`\`\`css
-:root {
-  --color-primary: ${themeTokensJson.color.primary[500]};
-  --color-secondary: ${themeTokensJson.color.secondary[500]};
-  --color-accent: ${themeTokensJson.color.accent[500]};
-  --radius-md: ${themeTokensJson.radius.md};
-  --shadow-md: ${themeTokensJson.shadow.md};
 }
-\`\`\`
 
-## Base Typography & Page
-
-\`\`\`css
-body {
-  font-family: ${headingFont};
-  color: var(--color-text-primary, #111827);
-  background: var(--color-bg-base, #fff);
+function pickCssVarColor(cssVars: Record<string, string>, patterns: RegExp[]) {
+  const entries = Object.entries(cssVars);
+  for (const [key, raw] of entries) {
+    if (!patterns.some((pattern) => pattern.test(key))) {
+      continue;
+    }
+    const normalized = normalizeCssColor(raw);
+    if (normalized) {
+      return normalized;
+    }
+  }
+  return '';
 }
-\`\`\`
 
-## Core Components (Button / Card / Input)
-
-\`\`\`css
-.btn-primary {
-  background: var(--color-primary);
-  border-radius: var(--radius-md);
-  box-shadow: var(--shadow-md);
+function normalizeCssColor(raw: unknown) {
+  const value = String(raw || '').trim();
+  if (!value || value.startsWith('var(')) {
+    return '';
+  }
+  if (/^#([\da-f]{3}|[\da-f]{6}|[\da-f]{8})$/i.test(value)) {
+    if (value.length === 4) {
+      const r = value[1];
+      const g = value[2];
+      const b = value[3];
+      return `#${r}${r}${g}${g}${b}${b}`.toLowerCase();
+    }
+    return value.slice(0, 7).toLowerCase();
+  }
+  const m = value.match(/rgba?\((\d+),\s*(\d+),\s*(\d+)/i);
+  if (m) {
+    const r = Number(m[1]).toString(16).padStart(2, '0');
+    const g = Number(m[2]).toString(16).padStart(2, '0');
+    const b = Number(m[3]).toString(16).padStart(2, '0');
+    return `#${r}${g}${b}`.toLowerCase();
+  }
+  return '';
 }
-.card {
-  border: 1px solid #e5e7eb;
-  border-radius: var(--radius-md);
+
+function pickSpacingFromCssVars(cssVars: Record<string, string>) {
+  const out: Record<string, string> = {};
+  const preferred = [1, 2, 3, 4, 6, 8];
+  for (const n of preferred) {
+    const patterns = [
+      new RegExp(`--(space|spacing|gap|size)[-_]?${n}\\b`, 'i'),
+      new RegExp(`--(space|spacing|gap)[-_]?(xs|sm|md|lg|xl)\\b`, 'i')
+    ];
+    for (const [key, raw] of Object.entries(cssVars)) {
+      if (!patterns.some((p) => p.test(key))) {
+        continue;
+      }
+      const value = normalizeCssSize(raw);
+      if (value) {
+        out[String(n)] = value;
+        break;
+      }
+    }
+  }
+  return out;
 }
-\`\`\`
 
-## Hero/Layout Skeleton
-
-\`\`\`css
-.hero {
-  display: grid;
-  grid-template-columns: 1.2fr 1fr;
-  gap: 2rem;
+function normalizeCssSize(raw: unknown) {
+  const value = String(raw || '').trim();
+  if (!value || value.startsWith('var(')) {
+    return '';
+  }
+  const pxMatch = value.match(/^(\d+(\.\d+)?)px$/i);
+  if (pxMatch) {
+    return `${pxMatch[1]}px`;
+  }
+  const remMatch = value.match(/^(\d+(\.\d+)?)rem$/i);
+  if (remMatch) {
+    return `${remMatch[1]}rem`;
+  }
+  return '';
 }
-\`\`\`
-`;
 
-  return { reportMarkdown, themeTokensJson, snippetsMarkdown };
+function deriveSpacingFromCandidates(candidates: Array<number>) {
+  const list = (candidates || []).filter((n) => typeof n === 'number' && isFinite(n) && n > 0);
+  if (list.length === 0) {
+    return {};
+  }
+  const unique = [...new Set(list)].sort((a, b) => a - b);
+  const keys = ['1', '2', '3', '4', '6', '8'];
+  const out: Record<string, string> = {};
+  for (let i = 0; i < keys.length && i < unique.length; i += 1) {
+    out[keys[i]] = `${Math.round(unique[i])}px`;
+  }
+  // Require至少 4 个级别，避免过于稀疏
+  if (Object.keys(out).length < 4) {
+    return {};
+  }
+  return out;
 }
 
 function inferStyleTags(snapshot: Snapshot, topColors: SnapshotColor[]) {
@@ -720,7 +885,6 @@ function buildStylePack(
     files: {
       report: './style-report.md',
       tokens: './theme-tokens.json',
-      snippets: './style-snippets.md',
       reference_full: context.screenshotDataUrl ? './reference-full.png' : null
     }
   };
@@ -728,7 +892,6 @@ function buildStylePack(
   const files: Record<string, string> = {
     'style-report.md': structured.reportMarkdown,
     'theme-tokens.json': JSON.stringify(structured.themeTokensJson, null, 2),
-    'style-snippets.md': structured.snippetsMarkdown,
     'manifest.json': JSON.stringify(manifest, null, 2)
   };
 
@@ -742,7 +905,7 @@ function buildStylePack(
 function validateStylePack(pack: Pack) {
   const errors: string[] = [];
   const files = pack?.files || {};
-  const required = ['style-report.md', 'theme-tokens.json', 'style-snippets.md', 'manifest.json'];
+  const required = ['style-report.md', 'theme-tokens.json', 'manifest.json'];
 
   for (const name of required) {
     if (!files[name]) {

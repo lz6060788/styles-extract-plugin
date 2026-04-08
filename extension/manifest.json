@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "Styles Extract Plugin",
   "description": "Extract webpage visual style and export a style pack for vibe-coding.",
-  "version": "0.1.17",
+  "version": "0.1.23",
   "permissions": [
     "activeTab",
     "scripting",
